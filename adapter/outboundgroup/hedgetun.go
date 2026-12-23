@@ -155,9 +155,17 @@ func (s *hedgeTunState) start() (*hedgeconn.Client, error) {
 	if !ready {
 		log.Warnln("[%s] starting without every provider loaded", s.name)
 	}
+	counts := make(map[string]int)
+	for _, m := range members {
+		counts[m.name]++
+	}
 	paths := make([]hedgeconn.Path, len(members))
 	for i, m := range members {
-		paths[i] = hedgeconn.Path{Name: m.name, Addr: m.addr, Dial: s.dialer(m.name)}
+		label := m.name
+		if counts[label] > 1 && m.provider != "" {
+			label = m.provider + "/" + label
+		}
+		paths[i] = hedgeconn.Path{Name: label, Addr: m.addr, Dial: s.dialer(m.proxyKey)}
 	}
 	cl, err := hedgeconn.Start(s.ctx, s.cfg, paths)
 	if err != nil {
@@ -220,7 +228,10 @@ func providersReady[Pd providerLoad](ps []Pd) bool {
 }
 
 // member is one candidate relay: a proxy's name and the address it dials.
-type member struct{ name, addr string }
+type member struct {
+	proxyKey
+	addr string
+}
 
 // members are the relays: the group's proxies, one per server address.
 // COMPATIBLE (an empty group's fallback) is no relay.
@@ -243,7 +254,7 @@ func (s *hedgeTunState) members() []member {
 			}
 			seen[addr] = true
 		}
-		out = append(out, member{name: p.Name(), addr: addr})
+		out = append(out, member{proxyKey: proxyKey{p.Name(), p.ProxyInfo().ProviderName}, addr: addr})
 		if len(out) == hedgeTunMaxPaths {
 			break
 		}
@@ -281,19 +292,18 @@ func toIPs(addrs []netip.Addr) []net.IP {
 	return ips
 }
 
-// dialer connects to the hedgetun server through the member named name, as
-// it is now: a provider update replaces the proxy under the same name.
-func (s *hedgeTunState) dialer(name string) func(ctx context.Context, server string) (net.Conn, error) {
+// Redials follow replacements inside the original provider only.
+func (s *hedgeTunState) dialer(key proxyKey) func(ctx context.Context, server string) (net.Conn, error) {
 	return func(ctx context.Context, server string) (net.Conn, error) {
 		var proxy C.Proxy
 		for _, p := range s.gb.GetProxies(false) {
-			if p.Name() == name {
+			if p.Name() == key.name && p.ProxyInfo().ProviderName == key.provider {
 				proxy = p
 				break
 			}
 		}
 		if proxy == nil {
-			return nil, fmt.Errorf("%s is no longer a member", name)
+			return nil, fmt.Errorf("%s from provider %q is no longer a member", key.name, key.provider)
 		}
 		host, port, err := net.SplitHostPort(server)
 		if err != nil {

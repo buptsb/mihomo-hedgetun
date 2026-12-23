@@ -119,6 +119,18 @@ func (gb *GroupBase) Touch() {
 	}
 }
 
+type proxyKey struct{ name, provider string }
+
+// Ordinary groups select by name. HedgeTun needs every provider's relay
+// even when several subscriptions use the same display name.
+func (gb *GroupBase) proxyKey(p C.Proxy) proxyKey {
+	key := proxyKey{name: p.Name()}
+	if gb.Type() == C.HedgeTun {
+		key.provider = p.ProxyInfo().ProviderName
+	}
+	return key
+}
+
 func (gb *GroupBase) GetProxies(touch bool) []C.Proxy {
 	providerVersions := make([]uint32, len(gb.providers))
 	for i, pd := range gb.providers {
@@ -171,22 +183,22 @@ func (gb *GroupBase) GetProxies(touch bool) []C.Proxy {
 	// when there are multiple providers, the array needs to be reordered as a whole.
 	if len(gb.providers) > 1 && len(gb.filterRegs) > 1 {
 		var newProxies []C.Proxy
-		proxiesSet := map[string]struct{}{}
+		proxiesSet := map[proxyKey]struct{}{}
 		for _, filterReg := range gb.filterRegs {
 			for _, p := range proxies {
-				name := p.Name()
-				if mat, _ := filterReg.MatchString(name); mat {
-					if _, ok := proxiesSet[name]; !ok {
-						proxiesSet[name] = struct{}{}
+				key := gb.proxyKey(p)
+				if mat, _ := filterReg.MatchString(key.name); mat {
+					if _, ok := proxiesSet[key]; !ok {
+						proxiesSet[key] = struct{}{}
 						newProxies = append(newProxies, p)
 					}
 				}
 			}
 		}
 		for _, p := range proxies { // add not matched proxies at the end
-			name := p.Name()
-			if _, ok := proxiesSet[name]; !ok {
-				proxiesSet[name] = struct{}{}
+			key := gb.proxyKey(p)
+			if _, ok := proxiesSet[key]; !ok {
+				proxiesSet[key] = struct{}{}
 				newProxies = append(newProxies, p)
 			}
 		}

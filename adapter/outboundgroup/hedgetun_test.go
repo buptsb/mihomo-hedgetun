@@ -2,7 +2,7 @@ package outboundgroup
 
 import (
 	"context"
-	C "github.com/metacubex/mihomo/constant"
+	"errors"
 	"os"
 	"regexp"
 	"sort"
@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/common/yaml"
+	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
 )
 
@@ -142,5 +143,54 @@ func TestHedgeTunWaitsBeforeSnapshot(t *testing.T) {
 		gb: NewGroupBase(GroupBaseOption{Providers: providers})}
 	if _, err := s.start(); err == nil || pd.reads != 0 {
 		t.Fatalf("loading provider read %d times, start error %v", pd.reads, err)
+	}
+}
+
+type testRelay struct {
+	C.Proxy
+	provider, addr string
+}
+
+func (p testRelay) Name() string           { return "HK" }
+func (p testRelay) Addr() string           { return p.addr }
+func (p testRelay) Type() C.AdapterType    { return C.Socks5 }
+func (p testRelay) ProxyInfo() C.ProxyInfo { return C.ProxyInfo{ProviderName: p.provider} }
+func (p testRelay) DialContext(context.Context, *C.Metadata) (C.Conn, error) {
+	return nil, errors.New(p.addr)
+}
+
+type testSubscription struct {
+	P.ProxyProvider
+	version uint32
+	proxies []C.Proxy
+}
+
+func (p *testSubscription) Version() uint32            { return p.version }
+func (p *testSubscription) Proxies() []C.Proxy         { return p.proxies }
+func (p *testSubscription) VehicleType() P.VehicleType { return P.HTTP }
+
+func TestHedgeTunProviderIdentity(t *testing.T) {
+	for _, filter := range []string{"", "HK", "HK`K"} {
+		a := &testSubscription{version: 1, proxies: []C.Proxy{testRelay{provider: "a", addr: "127.0.0.1:1"}}}
+		b := &testSubscription{version: 1, proxies: []C.Proxy{testRelay{provider: "b", addr: "127.0.0.1:2"}}}
+		s := &hedgeTunState{gb: NewGroupBase(GroupBaseOption{Type: C.HedgeTun, Providers: []P.ProxyProvider{a, b}, Filter: filter})}
+		ms := s.members()
+		if len(ms) != 2 {
+			t.Fatalf("filter %q: members %v", filter, ms)
+		}
+		dial := s.dialer(ms[1].proxyKey)
+		check := func(want string) {
+			t.Helper()
+			if _, err := dial(context.Background(), "127.0.0.1:443"); err == nil || err.Error() != want {
+				t.Fatalf("filter %q: dial %v, want %s", filter, err, want)
+			}
+		}
+		check("127.0.0.1:2")
+		b.proxies = []C.Proxy{testRelay{provider: "b", addr: "127.0.0.1:3"}}
+		b.version++
+		check("127.0.0.1:3")
+		b.proxies = nil
+		b.version++
+		check(`HK from provider "b" is no longer a member`)
 	}
 }
