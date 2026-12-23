@@ -55,9 +55,10 @@ type hedgeTunState struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 
-	mu     sync.Mutex
-	client *hedgeconn.Client
-	paths  []string // the members the tunnel dials, fixed when it starts
+	mu       sync.Mutex
+	starting *hedgeTunStart
+	client   *hedgeconn.Client
+	paths    []string // the members the tunnel dials, fixed when it starts
 }
 
 func (h *HedgeTun) Now() string {
@@ -66,7 +67,7 @@ func (h *HedgeTun) Now() string {
 
 // DialContext implements C.ProxyAdapter
 func (h *HedgeTun) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
-	cl, err := h.state.start()
+	cl, err := h.state.startContext(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", h.Name(), err)
 	}
@@ -129,16 +130,60 @@ func (h *HedgeTun) Proxies() []C.Proxy {
 	return h.GetProxies(false)
 }
 
-// start starts the tunnel over the current members if it is not running.
+// One startup attempt belongs to the group. Individual dials may time
+// out while it waits on relay DNS without cancelling other callers.
+type hedgeTunStart struct {
+	done   chan struct{}
+	client *hedgeconn.Client
+	err    error
+}
+
 func (s *hedgeTunState) start() (*hedgeconn.Client, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.client != nil {
-		return s.client, nil
+	return s.startContext(context.Background())
+}
+
+func (s *hedgeTunState) startContext(ctx context.Context) (*hedgeconn.Client, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
+	s.mu.Lock()
 	if s.ctx.Err() != nil {
+		s.mu.Unlock()
 		return nil, net.ErrClosed
 	}
+	if cl := s.client; cl != nil {
+		s.mu.Unlock()
+		return cl, nil
+	}
+	attempt := s.starting
+	if attempt == nil {
+		attempt = &hedgeTunStart{done: make(chan struct{})}
+		s.starting = attempt
+		go s.runStart(attempt)
+	}
+	s.mu.Unlock()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-attempt.done:
+		return attempt.client, attempt.err
+	}
+}
+
+func (s *hedgeTunState) runStart(attempt *hedgeTunStart) {
+	cl, err := s.open()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cl != nil {
+		s.client, s.paths = cl, cl.Paths()
+	}
+	attempt.client, attempt.err = cl, err
+	s.starting = nil
+	close(attempt.done)
+}
+
+// open runs without the state lock. Only one attempt can reach it at a time.
+func (s *hedgeTunState) open() (*hedgeconn.Client, error) {
 	if s.created.IsZero() {
 		s.created = time.Now()
 	}
@@ -180,7 +225,6 @@ func (s *hedgeTunState) start() (*hedgeconn.Client, error) {
 	for _, a := range aliases {
 		log.Infoln("[%s] %s is another name for %s — not dialed", s.name, a.Name, a.Same)
 	}
-	s.client, s.paths = cl, names
 	return cl, nil
 }
 
@@ -335,6 +379,13 @@ func (s *hedgeTunState) dialed() []string {
 func (s *hedgeTunState) close() {
 	s.cancel()
 	s.mu.Lock()
+	if attempt := s.starting; attempt != nil {
+		// Cancellation prevents new attempts. Wait for this one to
+		// publish its result before detaching the client.
+		s.mu.Unlock()
+		<-attempt.done
+		s.mu.Lock()
+	}
 	cl := s.client
 	s.client = nil
 	s.mu.Unlock()

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"regexp"
 	"sort"
@@ -229,4 +230,45 @@ func TestHedgeTunKeepsCandidatesUntilResolution(t *testing.T) {
 	if got := len(s.members()); got != 256 {
 		t.Fatalf("passed %d candidates to deduplication", got)
 	}
+}
+
+func TestHedgeTunDialDeadlineDuringLookup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pd := &testSubscription{version: 1, proxies: []C.Proxy{testRelay{provider: "a", addr: "relay.invalid:443"}}}
+		h, err := NewHedgeTun(GroupCommonOption{Name: "test"}, map[string]any{"server": "127.0.0.1:443", "psk": strings.Repeat("ab", 16)}, nil, []P.ProxyProvider{pd})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h.Close()
+		calls := 0
+		h.state.cfg.SetLookup(func(ctx context.Context, host string) ([]net.IP, error) {
+			calls++
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+		h.WarmUp()
+		synctest.Wait()
+		if calls != 1 {
+			t.Fatalf("warm-up lookups: %d", calls)
+		}
+		for range 2 {
+			start := time.Now()
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+			_, err := h.DialContext(ctx, &C.Metadata{})
+			cancel()
+			if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != 20*time.Millisecond {
+				t.Fatalf("dial returned %v after %v", err, time.Since(start))
+			}
+		}
+		if calls != 1 {
+			t.Fatalf("dial started %d lookups", calls)
+		}
+		if paths := h.state.dialed(); len(paths) != 0 {
+			t.Fatalf("published before startup: %v", paths)
+		}
+		h.Close()
+		if _, err := h.state.start(); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("start after close: %v", err)
+		}
+	})
 }
