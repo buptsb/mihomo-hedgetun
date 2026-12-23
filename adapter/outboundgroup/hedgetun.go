@@ -142,14 +142,17 @@ func (s *hedgeTunState) start() (*hedgeconn.Client, error) {
 	if s.ctx.Err() != nil {
 		return nil, net.ErrClosed
 	}
+	// Readiness must precede the snapshot. A provider can finish loading
+	// immediately after GetProxies returns its last empty list.
+	ready := providersReady(s.providers)
+	if !ready && time.Since(s.created) < hedgeTunProviderGrace {
+		return nil, errors.New("providers still loading")
+	}
 	members := s.members()
 	if len(members) == 0 {
 		return nil, errors.New("no members yet")
 	}
-	if !providersReady(s.providers) {
-		if time.Since(s.created) < hedgeTunProviderGrace {
-			return nil, errors.New("providers still loading")
-		}
+	if !ready {
 		log.Warnln("[%s] starting without every provider loaded", s.name)
 	}
 	paths := make([]hedgeconn.Path, len(members))
@@ -198,15 +201,16 @@ type providerLoad interface {
 
 // providersReady reports whether every subscription the group uses has
 // finished its first load (Version counts loads, so 0 is "not yet"). The
-// executor initializes providers one by one, and the member list is fixed
+// executor initializes providers concurrently, and the member list is fixed
 // the moment the tunnel starts (D52), so the first provider done must not
 // fix it alone: with two subscriptions, the one with a hundred lines
 // loaded 8 ms before the one with two thousand, and the tunnel came up
 // over the small one only (D63).
 func providersReady[Pd providerLoad](ps []Pd) bool {
 	for _, pd := range ps {
-		if pd.VehicleType() == P.Compatible {
-			continue // holds the config's own proxies, loaded at once
+		switch pd.VehicleType() {
+		case P.Compatible, P.Inline:
+			continue // config-backed providers are populated at construction
 		}
 		if pd.Version() == 0 {
 			return false

@@ -2,10 +2,12 @@ package outboundgroup
 
 import (
 	"context"
+	C "github.com/metacubex/mihomo/constant"
 	"os"
 	"regexp"
 	"sort"
 	"testing"
+	"time"
 
 	"github.com/metacubex/mihomo/common/yaml"
 	P "github.com/metacubex/mihomo/constant/provider"
@@ -30,6 +32,8 @@ func TestProvidersReady(t *testing.T) {
 		want bool
 	}{
 		{"none used", nil, true},
+		{"inline already populated", []fakeProvider{{P.Inline, 0}}, true},
+		{"file still loading", []fakeProvider{{P.Inline, 0}, {P.File, 0}}, false},
 		{"one still loading", []fakeProvider{{P.HTTP, 0}}, false},
 		{"one loaded", []fakeProvider{{P.HTTP, 1}}, true},
 		{"second still loading", []fakeProvider{{P.HTTP, 1}, {P.HTTP, 0}}, false},
@@ -119,5 +123,24 @@ func TestRelayIPsOverSubscription(t *testing.T) {
 		relays, len(group), unresolved)
 	if relays > 0 && len(group) == 0 {
 		t.Fatal("nothing resolved: is DNS reachable from here?")
+	}
+}
+
+type loadingProvider struct {
+	P.ProxyProvider
+	reads int
+}
+
+func (p *loadingProvider) VehicleType() P.VehicleType { return P.File }
+func (p *loadingProvider) Version() uint32            { return 0 }
+func (p *loadingProvider) Proxies() []C.Proxy         { p.reads++; return nil }
+
+func TestHedgeTunWaitsBeforeSnapshot(t *testing.T) {
+	pd := &loadingProvider{}
+	providers := []P.ProxyProvider{pd}
+	s := &hedgeTunState{ctx: context.Background(), created: time.Now(), providers: providers,
+		gb: NewGroupBase(GroupBaseOption{Providers: providers})}
+	if _, err := s.start(); err == nil || pd.reads != 0 {
+		t.Fatalf("loading provider read %d times, start error %v", pd.reads, err)
 	}
 }
