@@ -3,6 +3,7 @@ package outboundgroup
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"regexp"
 	"sort"
@@ -217,4 +218,15 @@ func TestHedgeTunWarmUp(t *testing.T) {
 			t.Fatal("warm-up did not wait for provider")
 		}
 	})
+}
+
+func TestHedgeTunKeepsCandidatesUntilResolution(t *testing.T) {
+	pd := &testSubscription{version: 1}
+	for i := 0; i < 256; i++ {
+		pd.proxies = append(pd.proxies, testRelay{provider: "a", addr: fmt.Sprintf("alias-%03d:443", i)})
+	}
+	s := &hedgeTunState{gb: NewGroupBase(GroupBaseOption{Type: C.HedgeTun, Providers: []P.ProxyProvider{pd}})}
+	if got := len(s.members()); got != 256 {
+		t.Fatalf("passed %d candidates to deduplication", got)
+	}
 }

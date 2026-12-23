@@ -22,10 +22,6 @@ import (
 	"hedgetun/hedgeconn"
 )
 
-// hedgeTunMaxPaths is how many members a tunnel can dial (connection ids
-// are one byte); the server accepts server_opts.max_paths of them.
-const hedgeTunMaxPaths = 255
-
 // hedgeTunProviderGrace bounds how long the tunnel may start without a
 // provider that has not finished its first load: its fetch can hang, and
 // it must not hold every connection hostage for good.
@@ -177,9 +173,11 @@ func (s *hedgeTunState) start() (*hedgeconn.Client, error) {
 	}
 	names := cl.Paths()
 	log.Infoln("[%s] hedgetun to %s over %d members: %v", s.name, s.cfg.Server(), len(names), names)
-	// Members that share a machine with an earlier one are not relays of
-	// their own: one box, one uplink, so a copy through each is no copy.
-	for _, a := range cl.Aliases() {
+	aliases := cl.Aliases()
+	if omitted := len(paths) - len(aliases) - len(names); omitted > 0 {
+		log.Warnln("[%s] omitted %d endpoints beyond the tunnel path limit", s.name, omitted)
+	}
+	for _, a := range aliases {
 		log.Infoln("[%s] %s is another name for %s — not dialed", s.name, a.Name, a.Same)
 	}
 	s.client, s.paths = cl, names
@@ -246,10 +244,8 @@ type member struct {
 // members are the relays: the group's proxies, one per server address.
 // COMPATIBLE (an empty group's fallback) is no relay.
 //
-// The address is the one written in the config, so this only drops proxies
-// configured identically. Names that resolve to one machine are the common
-// case in a subscription (bgp04 and bgp10 of one provider are often one
-// box); hedgeconn.Start resolves the addresses and drops those (D60).
+// Drop identical addresses cheaply. hedgeconn.Start resolves the remaining
+// aliases and enforces the path limit on distinct IP and port pairs.
 func (s *hedgeTunState) members() []member {
 	var out []member
 	seen := map[string]bool{}
@@ -265,9 +261,6 @@ func (s *hedgeTunState) members() []member {
 			seen[addr] = true
 		}
 		out = append(out, member{proxyKey: proxyKey{p.Name(), p.ProxyInfo().ProviderName}, addr: addr})
-		if len(out) == hedgeTunMaxPaths {
-			break
-		}
 	}
 	return out
 }
