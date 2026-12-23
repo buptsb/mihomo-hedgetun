@@ -6,7 +6,9 @@ import (
 	"os"
 	"regexp"
 	"sort"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/metacubex/mihomo/common/yaml"
@@ -193,4 +195,26 @@ func TestHedgeTunProviderIdentity(t *testing.T) {
 		b.version++
 		check(`HK from provider "b" is no longer a member`)
 	}
+}
+
+func TestHedgeTunWarmUp(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pd := &loadingProvider{}
+		h, err := NewHedgeTun(GroupCommonOption{Name: "test"}, map[string]any{"server": "127.0.0.1:443", "psk": strings.Repeat("ab", 16)}, nil, []P.ProxyProvider{pd})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h.Close()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if !h.state.created.IsZero() {
+			t.Fatal("constructor started a tunnel")
+		}
+		h.WarmUp()
+		h.WarmUp()
+		synctest.Wait()
+		if h.state.created.IsZero() || pd.reads != 0 {
+			t.Fatal("warm-up did not wait for provider")
+		}
+	})
 }

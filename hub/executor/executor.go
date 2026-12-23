@@ -112,6 +112,11 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	tunnel.OnInnerLoading()
 
 	initInnerTcp()
+	for _, p := range cfg.Proxies {
+		if group, ok := p.Adapter().(*outboundgroup.HedgeTun); ok {
+			group.WarmUp()
+		}
+	}
 	loadProvider(cfg.Providers)
 	updateProfile(cfg)
 	loadProvider(cfg.RuleProviders)

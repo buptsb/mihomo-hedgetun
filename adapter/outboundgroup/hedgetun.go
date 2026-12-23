@@ -41,7 +41,8 @@ var errHedgeTunUDP = errors.New("hedgetun carries TCP only")
 // (third_party/hedgetun, hedgeconn).
 type HedgeTun struct {
 	*GroupBase
-	state *hedgeTunState
+	state    *hedgeTunState
+	warmOnce sync.Once
 }
 
 // hedgeTunState is the running part. It is apart from HedgeTun so that its
@@ -142,6 +143,9 @@ func (s *hedgeTunState) start() (*hedgeconn.Client, error) {
 	if s.ctx.Err() != nil {
 		return nil, net.ErrClosed
 	}
+	if s.created.IsZero() {
+		s.created = time.Now()
+	}
 	// Readiness must precede the snapshot. A provider can finish loading
 	// immediately after GetProxies returns its last empty list.
 	ready := providersReady(s.providers)
@@ -180,6 +184,12 @@ func (s *hedgeTunState) start() (*hedgeconn.Client, error) {
 	}
 	s.client, s.paths = cl, names
 	return cl, nil
+}
+
+// WarmUp is called by the executor once DNS and the inner dialer are ready.
+// Construction alone must not open paths, log files or debug listeners.
+func (h *HedgeTun) WarmUp() {
+	h.warmOnce.Do(func() { go h.state.warm() })
 }
 
 // warm starts the tunnel as soon as every provider has loaded and the
@@ -366,7 +376,6 @@ func NewHedgeTun(option GroupCommonOption, config map[string]any, emptyFallback 
 		gb:        gb,
 		cfg:       cfg,
 		providers: providers,
-		created:   time.Now(),
 		ctx:       ctx,
 		cancel:    cancel,
 	}
@@ -374,6 +383,5 @@ func NewHedgeTun(option GroupCommonOption, config map[string]any, emptyFallback 
 	// Stopping waits for the tunnel's goroutines; keep that off the
 	// runtime's single finalizer goroutine.
 	runtime.SetFinalizer(h, func(h *HedgeTun) { go h.state.close() })
-	go state.warm()
 	return h, nil
 }
