@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -55,10 +56,11 @@ type hedgeTunState struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 
-	mu       sync.Mutex
-	starting *hedgeTunStart
-	client   *hedgeconn.Client
-	paths    []string // the members the tunnel dials, fixed when it starts
+	mu        sync.Mutex
+	starting  *hedgeTunStart
+	client    *hedgeconn.Client
+	paths     []string              // the members the tunnel dials, fixed when it starts
+	endpoints map[string]relayOwner // live or dialing, including forks
 }
 
 func (h *HedgeTun) Now() string {
@@ -384,18 +386,73 @@ func (m member) lookup(proxies []C.Proxy) int {
 	return replacement
 }
 
+// A provider can move two previously distinct members onto one endpoint.
+// Track the actual address of every pending or open dial. A single dialer
+// owns the endpoint until its last sibling closes, even across refreshes.
+type relayOwner struct {
+	member *member
+	count  int
+}
+
+func relayEndpoint(addr string) string {
+	if ap, err := netip.ParseAddrPort(addr); err == nil {
+		return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()).String()
+	}
+	if host, port, err := net.SplitHostPort(addr); err == nil {
+		return net.JoinHostPort(strings.ToLower(host), port)
+	}
+	return addr
+}
+
+func (s *hedgeTunState) reserveEndpoint(addr string, key *member) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	owner := s.endpoints[addr]
+	if owner.member != nil && owner.member != key {
+		return false
+	}
+	if s.endpoints == nil {
+		s.endpoints = make(map[string]relayOwner)
+	}
+	s.endpoints[addr] = relayOwner{key, owner.count + 1}
+	return true
+}
+
+func (s *hedgeTunState) releaseEndpoint(addr string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	owner := s.endpoints[addr]
+	if owner.count <= 1 {
+		delete(s.endpoints, addr)
+		return
+	}
+	owner.count--
+	s.endpoints[addr] = owner
+}
+
+type hedgeTunRelayConn struct {
+	net.Conn
+	closeOnce func() error
+}
+
+func (c *hedgeTunRelayConn) Close() error { return c.closeOnce() }
+
 func (s *hedgeTunState) dialer(key member) func(ctx context.Context, server string) (net.Conn, error) {
-	// Forks can redial concurrently. Cache just an index for each path so
-	// an old generation never keeps a provider or a proxy alive.
+	// Forks can redial concurrently. Cache an index and endpoint key
+	// so we can release old providers and proxies after a refresh.
+	endpoint := relayEndpoint(key.addr)
 	var mu sync.Mutex
 	return func(ctx context.Context, server string) (net.Conn, error) {
 		proxies, generation := s.gb.proxySnapshot(false)
 		mu.Lock()
 		if generation == 0 || generation != key.generation {
 			key.index = key.lookup(proxies)
+			if key.index >= 0 {
+				endpoint = relayEndpoint(proxies[key.index].Addr())
+			}
 			key.generation = generation
 		}
-		index := key.index
+		index, addr := key.index, endpoint
 		mu.Unlock()
 		if index < 0 {
 			return nil, fmt.Errorf("%s from provider %q is no longer a member", key.name, key.provider)
@@ -414,7 +471,22 @@ func (s *hedgeTunState) dialer(key member) func(ctx context.Context, server stri
 		} else {
 			metadata.Host = host
 		}
-		return proxies[index].DialContext(ctx, metadata)
+		proxy := proxies[index]
+		if addr == "" {
+			return proxy.DialContext(ctx, metadata)
+		}
+		if !s.reserveEndpoint(addr, &key) {
+			return nil, fmt.Errorf("%s from provider %q shares an endpoint with another relay", key.name, key.provider)
+		}
+		c, err := proxy.DialContext(ctx, metadata)
+		if err != nil {
+			s.releaseEndpoint(addr)
+			return nil, err
+		}
+		return &hedgeTunRelayConn{Conn: c, closeOnce: sync.OnceValue(func() error {
+			defer s.releaseEndpoint(addr)
+			return c.Close()
+		})}, nil
 	}
 }
 
