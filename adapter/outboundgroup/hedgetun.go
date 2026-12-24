@@ -289,8 +289,10 @@ type proxyKey struct{ name, provider string }
 // member is one candidate relay: a proxy's name and the address it dials.
 type member struct {
 	proxyKey
-	addr  string
-	exact bool // the provider uses this name for distinct endpoints
+	addr       string
+	exact      bool // the provider uses this name for distinct endpoints
+	generation uint64
+	index      int // position in that generation, -1 if absent
 }
 
 // members are the relays: the group's proxies, one per server address.
@@ -303,7 +305,8 @@ func (s *hedgeTunState) members() []member {
 	seen := map[string]bool{}
 	first := map[proxyKey]string{}
 	exact := map[proxyKey]bool{}
-	for _, p := range s.gb.GetProxies(false) {
+	proxies, generation := s.gb.proxySnapshot(false)
+	for i, p := range proxies {
 		if p == nil || p.Type() == C.Compatible {
 			continue
 		}
@@ -319,7 +322,7 @@ func (s *hedgeTunState) members() []member {
 			}
 			seen[addr] = true
 		}
-		out = append(out, member{proxyKey: key, addr: addr})
+		out = append(out, member{proxyKey: key, addr: addr, generation: generation, index: i})
 	}
 	for i := range out {
 		out[i].exact = exact[out[i].proxyKey]
@@ -360,31 +363,41 @@ func toIPs(addrs []netip.Addr) []net.IP {
 // A unique name follows replacements in its original provider. If that
 // provider has several endpoints with the name, redial the original one.
 // Another endpoint may already have its own path through this tunnel.
-func (m member) lookup(proxies []C.Proxy) C.Proxy {
-	var replacement C.Proxy
+func (m member) lookup(proxies []C.Proxy) int {
+	replacement := -1
 	ambiguous := false
-	for _, p := range proxies {
+	for i, p := range proxies {
 		if p == nil || p.Name() != m.name || p.ProxyInfo().ProviderName != m.provider || p.Type() == C.Compatible {
 			continue
 		}
 		if p.Addr() == m.addr {
-			return p
+			return i
 		}
-		if replacement != nil && replacement.Addr() != p.Addr() {
+		if replacement >= 0 && proxies[replacement].Addr() != p.Addr() {
 			ambiguous = true
 		}
-		replacement = p
+		replacement = i
 	}
 	if m.exact || ambiguous {
-		return nil
+		return -1
 	}
 	return replacement
 }
 
 func (s *hedgeTunState) dialer(key member) func(ctx context.Context, server string) (net.Conn, error) {
+	// Forks can redial concurrently. Cache just an index for each path so
+	// an old generation never keeps a provider or a proxy alive.
+	var mu sync.Mutex
 	return func(ctx context.Context, server string) (net.Conn, error) {
-		proxy := key.lookup(s.gb.GetProxies(false))
-		if proxy == nil {
+		proxies, generation := s.gb.proxySnapshot(false)
+		mu.Lock()
+		if generation == 0 || generation != key.generation {
+			key.index = key.lookup(proxies)
+			key.generation = generation
+		}
+		index := key.index
+		mu.Unlock()
+		if index < 0 {
 			return nil, fmt.Errorf("%s from provider %q is no longer a member", key.name, key.provider)
 		}
 		host, port, err := net.SplitHostPort(server)
@@ -401,7 +414,7 @@ func (s *hedgeTunState) dialer(key member) func(ctx context.Context, server stri
 		} else {
 			metadata.Host = host
 		}
-		return proxy.DialContext(ctx, metadata)
+		return proxies[index].DialContext(ctx, metadata)
 	}
 }
 

@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -346,5 +348,98 @@ func TestHedgeTunFilterIdentities(t *testing.T) {
 		if len(ps) != want || ps[0].Addr() != a.addr {
 			t.Errorf("%v returned %v, want %d starting with %s", typ, ps, want, a.addr)
 		}
+	}
+}
+
+type relayList struct {
+	version uint32
+	proxies []C.Proxy
+}
+type concurrentSubscription struct {
+	P.ProxyProvider
+	current atomic.Pointer[relayList]
+}
+
+func (p *concurrentSubscription) Version() uint32    { return p.current.Load().version }
+func (p *concurrentSubscription) Proxies() []C.Proxy { return p.current.Load().proxies }
+
+func TestHedgeTunConcurrentRedial(t *testing.T) {
+	a := testRelay{provider: "a", addr: "127.0.0.1:101"}
+	b := testRelay{provider: "a", addr: "127.0.0.1:102"}
+	pd := new(concurrentSubscription)
+	pd.current.Store(&relayList{1, []C.Proxy{a, b}})
+	s := &hedgeTunState{gb: NewGroupBase(GroupBaseOption{Type: C.HedgeTun, Providers: []P.ProxyProvider{pd}})}
+	dial := s.dialer(s.members()[1])
+	check := func(want string) bool {
+		_, err := dial(context.Background(), "127.0.0.1:443")
+		if err == nil || err.Error() != want {
+			t.Errorf("got %v, want %s", err, want)
+			return false
+		}
+		return true
+	}
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range 4 {
+		wg.Go(func() {
+			<-start
+			for range 250 {
+				if !check(b.addr) {
+					return
+				}
+			}
+		})
+	}
+	close(start)
+	for i := range 250 {
+		ps := []C.Proxy{a, b}
+		if i%2 == 0 {
+			ps = []C.Proxy{b, a}
+		}
+		pd.current.Store(&relayList{uint32(i + 2), ps})
+	}
+	wg.Wait()
+	for i, ps := range [][]C.Proxy{{a}, nil, {a}, {b}, {b, a}} {
+		pd.current.Store(&relayList{uint32(i + 252), ps})
+		want := b.addr
+		if i < 3 {
+			want = `HK from provider "a" is no longer a member`
+		}
+		for range 2 {
+			check(want)
+		}
+	}
+}
+
+type countingRelay struct {
+	testRelay
+	reads int
+}
+
+func (p *countingRelay) Name() string { p.reads++; return "HK" }
+
+func TestHedgeTunReusesRedialPosition(t *testing.T) {
+	a := &countingRelay{testRelay: testRelay{provider: "a", addr: "127.0.0.1:101"}}
+	b := testRelay{provider: "a", addr: "127.0.0.1:102"}
+	pd := &testSubscription{version: 1, proxies: []C.Proxy{a, b}}
+	s := &hedgeTunState{gb: NewGroupBase(GroupBaseOption{Type: C.HedgeTun, Providers: []P.ProxyProvider{pd}})}
+	dial := s.dialer(s.members()[1])
+	a.reads = 0
+	for i, ps := range [][]C.Proxy{{a, b}, {b, a}, {a}, {a, b}} {
+		pd.proxies = ps
+		pd.version++
+		want := b.addr
+		if i == 2 {
+			want = `HK from provider "a" is no longer a member`
+		}
+		for range 4 {
+			if _, err := dial(context.Background(), "127.0.0.1:443"); err == nil || err.Error() != want {
+				t.Fatalf("generation %d got %v, want %q", i, err, want)
+			}
+		}
+		if a.reads > 1 {
+			t.Errorf("scanned preceding relay %d times in generation %d", a.reads, i)
+		}
+		a.reads = 0
 	}
 }

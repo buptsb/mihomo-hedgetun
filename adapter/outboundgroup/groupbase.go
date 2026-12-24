@@ -39,6 +39,7 @@ type GroupBase struct {
 	getProxiesMutex  sync.Mutex
 	providerVersions []uint32
 	providerProxies  []C.Proxy
+	proxyGeneration  uint64 // identifies the exact cached slice
 }
 
 type GroupBaseOption struct {
@@ -146,6 +147,13 @@ func (gb *GroupBase) firstMatch() func(string, C.Proxy) bool {
 }
 
 func (gb *GroupBase) GetProxies(touch bool) []C.Proxy {
+	proxies, _ := gb.proxySnapshot(touch)
+	return proxies
+}
+
+// A generation identifies the filtered list under getProxiesMutex.
+// An empty fallback is never cached and has generation zero.
+func (gb *GroupBase) proxySnapshot(touch bool) ([]C.Proxy, uint64) {
 	providerVersions := make([]uint32, len(gb.providers))
 	for i, pd := range gb.providers {
 		if touch { // touch first
@@ -160,7 +168,7 @@ func (gb *GroupBase) GetProxies(touch bool) []C.Proxy {
 
 	// return the cached proxies if version not changed
 	if slices.Equal(providerVersions, gb.providerVersions) {
-		return gb.providerProxies
+		return gb.providerProxies, gb.proxyGeneration
 	}
 
 	var proxies []C.Proxy
@@ -242,14 +250,14 @@ func (gb *GroupBase) GetProxies(touch bool) []C.Proxy {
 	}
 
 	if len(proxies) == 0 {
-		return []C.Proxy{gb.EmptyFallback()}
+		return []C.Proxy{gb.EmptyFallback()}, 0
 	}
 
 	// only cache when proxies not empty
 	gb.providerVersions = providerVersions
 	gb.providerProxies = proxies
-
-	return proxies
+	gb.proxyGeneration++
+	return proxies, gb.proxyGeneration
 }
 
 func (gb *GroupBase) URLTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (map[string]uint16, error) {
