@@ -119,16 +119,30 @@ func (gb *GroupBase) Touch() {
 	}
 }
 
-type proxyKey struct{ name, provider string }
-
-// Ordinary groups select by name. HedgeTun needs every provider's relay
-// even when several subscriptions use the same display name.
-func (gb *GroupBase) proxyKey(p C.Proxy) proxyKey {
-	key := proxyKey{name: p.Name()}
+// firstMatch records proxies already included by a filter. Ordinary groups
+// select by name. HedgeTun can use several endpoints with the same name,
+// even within a single provider.
+func (gb *GroupBase) firstMatch() func(string, C.Proxy) bool {
 	if gb.Type() == C.HedgeTun {
-		key.provider = p.ProxyInfo().ProviderName
+		type key struct{ name, provider, addr string }
+		seen := make(map[key]struct{})
+		return func(name string, p C.Proxy) bool {
+			k := key{name, p.ProxyInfo().ProviderName, p.Addr()}
+			if _, ok := seen[k]; ok {
+				return false
+			}
+			seen[k] = struct{}{}
+			return true
+		}
 	}
-	return key
+	seen := make(map[string]struct{})
+	return func(name string, _ C.Proxy) bool {
+		if _, ok := seen[name]; ok {
+			return false
+		}
+		seen[name] = struct{}{}
+		return true
+	}
 }
 
 func (gb *GroupBase) GetProxies(touch bool) []C.Proxy {
@@ -162,15 +176,12 @@ func (gb *GroupBase) GetProxies(touch bool) []C.Proxy {
 			}
 
 			var newProxies []C.Proxy
-			proxiesSet := map[string]struct{}{}
+			first := gb.firstMatch()
 			for _, filterReg := range gb.filterRegs {
 				for _, p := range pd.Proxies() {
 					name := p.Name()
-					if mat, _ := filterReg.MatchString(name); mat {
-						if _, ok := proxiesSet[name]; !ok {
-							proxiesSet[name] = struct{}{}
-							newProxies = append(newProxies, p)
-						}
+					if mat, _ := filterReg.MatchString(name); mat && first(name, p) {
+						newProxies = append(newProxies, p)
 					}
 				}
 			}
@@ -183,22 +194,17 @@ func (gb *GroupBase) GetProxies(touch bool) []C.Proxy {
 	// when there are multiple providers, the array needs to be reordered as a whole.
 	if len(gb.providers) > 1 && len(gb.filterRegs) > 1 {
 		var newProxies []C.Proxy
-		proxiesSet := map[proxyKey]struct{}{}
+		first := gb.firstMatch()
 		for _, filterReg := range gb.filterRegs {
 			for _, p := range proxies {
-				key := gb.proxyKey(p)
-				if mat, _ := filterReg.MatchString(key.name); mat {
-					if _, ok := proxiesSet[key]; !ok {
-						proxiesSet[key] = struct{}{}
-						newProxies = append(newProxies, p)
-					}
+				name := p.Name()
+				if mat, _ := filterReg.MatchString(name); mat && first(name, p) {
+					newProxies = append(newProxies, p)
 				}
 			}
 		}
 		for _, p := range proxies { // add not matched proxies at the end
-			key := gb.proxyKey(p)
-			if _, ok := proxiesSet[key]; !ok {
-				proxiesSet[key] = struct{}{}
+			if first(p.Name(), p) {
 				newProxies = append(newProxies, p)
 			}
 		}

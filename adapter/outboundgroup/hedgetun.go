@@ -205,12 +205,17 @@ func (s *hedgeTunState) open() (*hedgeconn.Client, error) {
 		counts[m.name]++
 	}
 	paths := make([]hedgeconn.Path, len(members))
+	ordinals := map[proxyKey]int{}
 	for i, m := range members {
 		label := m.name
 		if counts[label] > 1 && m.provider != "" {
 			label = m.provider + "/" + label
 		}
-		paths[i] = hedgeconn.Path{Name: label, Addr: m.addr, Dial: s.dialer(m.proxyKey)}
+		if m.exact {
+			ordinals[m.proxyKey]++
+			label += " #" + strconv.Itoa(ordinals[m.proxyKey])
+		}
+		paths[i] = hedgeconn.Path{Name: label, Addr: m.addr, Dial: s.dialer(m)}
 	}
 	cl, err := hedgeconn.Start(s.ctx, s.cfg, paths)
 	if err != nil {
@@ -279,10 +284,13 @@ func providersReady[Pd providerLoad](ps []Pd) bool {
 	return true
 }
 
+type proxyKey struct{ name, provider string }
+
 // member is one candidate relay: a proxy's name and the address it dials.
 type member struct {
 	proxyKey
-	addr string
+	addr  string
+	exact bool // the provider uses this name for distinct endpoints
 }
 
 // members are the relays: the group's proxies, one per server address.
@@ -293,18 +301,28 @@ type member struct {
 func (s *hedgeTunState) members() []member {
 	var out []member
 	seen := map[string]bool{}
+	first := map[proxyKey]string{}
+	exact := map[proxyKey]bool{}
 	for _, p := range s.gb.GetProxies(false) {
-		if p.Type() == C.Compatible {
+		if p == nil || p.Type() == C.Compatible {
 			continue
 		}
 		addr := p.Addr()
+		key := proxyKey{p.Name(), p.ProxyInfo().ProviderName}
+		if prev, ok := first[key]; ok && prev != addr {
+			exact[key] = true
+		}
+		first[key] = addr
 		if addr != "" {
 			if seen[addr] {
 				continue
 			}
 			seen[addr] = true
 		}
-		out = append(out, member{proxyKey: proxyKey{p.Name(), p.ProxyInfo().ProviderName}, addr: addr})
+		out = append(out, member{proxyKey: key, addr: addr})
+	}
+	for i := range out {
+		out[i].exact = exact[out[i].proxyKey]
 	}
 	return out
 }
@@ -339,16 +357,33 @@ func toIPs(addrs []netip.Addr) []net.IP {
 	return ips
 }
 
-// Redials follow replacements inside the original provider only.
-func (s *hedgeTunState) dialer(key proxyKey) func(ctx context.Context, server string) (net.Conn, error) {
-	return func(ctx context.Context, server string) (net.Conn, error) {
-		var proxy C.Proxy
-		for _, p := range s.gb.GetProxies(false) {
-			if p.Name() == key.name && p.ProxyInfo().ProviderName == key.provider {
-				proxy = p
-				break
-			}
+// A unique name follows replacements in its original provider. If that
+// provider has several endpoints with the name, redial the original one.
+// Another endpoint may already have its own path through this tunnel.
+func (m member) lookup(proxies []C.Proxy) C.Proxy {
+	var replacement C.Proxy
+	ambiguous := false
+	for _, p := range proxies {
+		if p == nil || p.Name() != m.name || p.ProxyInfo().ProviderName != m.provider || p.Type() == C.Compatible {
+			continue
 		}
+		if p.Addr() == m.addr {
+			return p
+		}
+		if replacement != nil && replacement.Addr() != p.Addr() {
+			ambiguous = true
+		}
+		replacement = p
+	}
+	if m.exact || ambiguous {
+		return nil
+	}
+	return replacement
+}
+
+func (s *hedgeTunState) dialer(key member) func(ctx context.Context, server string) (net.Conn, error) {
+	return func(ctx context.Context, server string) (net.Conn, error) {
+		proxy := key.lookup(s.gb.GetProxies(false))
 		if proxy == nil {
 			return nil, fmt.Errorf("%s from provider %q is no longer a member", key.name, key.provider)
 		}

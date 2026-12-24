@@ -182,7 +182,7 @@ func TestHedgeTunProviderIdentity(t *testing.T) {
 		if len(ms) != 2 {
 			t.Fatalf("filter %q: members %v", filter, ms)
 		}
-		dial := s.dialer(ms[1].proxyKey)
+		dial := s.dialer(ms[1])
 		check := func(want string) {
 			t.Helper()
 			if _, err := dial(context.Background(), "127.0.0.1:443"); err == nil || err.Error() != want {
@@ -271,4 +271,80 @@ func TestHedgeTunDialDeadlineDuringLookup(t *testing.T) {
 			t.Fatalf("start after close: %v", err)
 		}
 	})
+}
+
+// A provider can publish colliding display names for distinct endpoints.
+// The old redial lookup sent both paths down the first proxy.
+func TestHedgeTunRepeatedProviderNames(t *testing.T) {
+	for _, filter := range []string{"", "HK", "HK`K"} {
+		a := testRelay{provider: "a", addr: "127.0.0.1:101"}
+		b := testRelay{provider: "a", addr: "127.0.0.1:102"}
+		other := testRelay{provider: "b", addr: "127.0.0.1:103"}
+		pd := &testSubscription{version: 1, proxies: []C.Proxy{a, b}}
+		pd2 := &testSubscription{version: 1, proxies: []C.Proxy{other}}
+		s := &hedgeTunState{gb: NewGroupBase(GroupBaseOption{Type: C.HedgeTun, Providers: []P.ProxyProvider{pd, pd2}, Filter: filter})}
+		got := s.members()
+		if len(got) != 3 {
+			t.Errorf("%q: got %d members, want 3", filter, len(got))
+			continue
+		}
+		dials := make([]func(context.Context, string) (net.Conn, error), len(got))
+		for i := range got {
+			dials[i] = s.dialer(got[i])
+		}
+		check := func(i int, addr string) {
+			t.Helper()
+			_, err := dials[i](context.Background(), "127.0.0.1:443")
+			if err == nil || err.Error() != addr {
+				t.Errorf("%q: member %d got %v, want %s", filter, i, err, addr)
+			}
+		}
+		check(0, a.addr)
+		check(1, b.addr)
+		check(2, other.addr)
+		pd.proxies = []C.Proxy{b, a}
+		pd.version++
+		check(0, a.addr)
+		check(1, b.addr)
+		pd.proxies = []C.Proxy{b}
+		pd.version++
+		check(0, `HK from provider "a" is no longer a member`)
+		check(1, b.addr)
+		pd.proxies = nil
+		pd2.proxies = nil
+		pd.version++
+		pd2.version++
+		check(2, `HK from provider "b" is no longer a member`)
+		if got := s.members(); len(got) != 0 {
+			t.Errorf("empty group produced %v", got)
+		}
+	}
+}
+
+func TestHedgeTunProviderBecomesAmbiguous(t *testing.T) {
+	a := testRelay{provider: "a", addr: "127.0.0.1:101"}
+	b := testRelay{provider: "a", addr: "127.0.0.1:102"}
+	pd := &testSubscription{version: 1, proxies: []C.Proxy{a}}
+	s := &hedgeTunState{gb: NewGroupBase(GroupBaseOption{Type: C.HedgeTun, Providers: []P.ProxyProvider{pd}})}
+	dial := s.dialer(s.members()[0])
+	pd.proxies = []C.Proxy{b, a}
+	pd.version++
+	if _, err := dial(context.Background(), "127.0.0.1:443"); err == nil || err.Error() != a.addr {
+		t.Fatalf("dial changed to a namesake: %v", err)
+	}
+}
+
+func TestHedgeTunFilterIdentities(t *testing.T) {
+	a := testRelay{provider: "a", addr: "127.0.0.1:101"}
+	b := testRelay{provider: "a", addr: "127.0.0.1:102"}
+	other := testRelay{provider: "b", addr: "127.0.0.1:103"}
+	pd := &testSubscription{version: 1, proxies: []C.Proxy{a, b, a}}
+	pd2 := &testSubscription{version: 1, proxies: []C.Proxy{other}}
+	for typ, want := range map[C.AdapterType]int{C.HedgeTun: 3, C.Selector: 1} {
+		gb := NewGroupBase(GroupBaseOption{Type: typ, Providers: []P.ProxyProvider{pd, pd2}, Filter: "HK`K"})
+		ps := gb.GetProxies(false)
+		if len(ps) != want || ps[0].Addr() != a.addr {
+			t.Errorf("%v returned %v, want %d starting with %s", typ, ps, want, a.addr)
+		}
+	}
 }
