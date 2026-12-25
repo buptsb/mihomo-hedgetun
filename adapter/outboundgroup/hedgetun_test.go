@@ -443,3 +443,84 @@ func TestHedgeTunReusesRedialPosition(t *testing.T) {
 		a.reads = 0
 	}
 }
+
+// A renamed node keeps its endpoint and so its path; the dialer must still
+// find it. One whose endpoint left the provider must not dial another.
+func TestHedgeTunRenamedMember(t *testing.T) {
+	a := testRelay{provider: "a", addr: "127.0.0.1:101"}
+	pd := &testSubscription{version: 1, proxies: []C.Proxy{a}}
+	s := &hedgeTunState{gb: NewGroupBase(GroupBaseOption{Type: C.HedgeTun, Providers: []P.ProxyProvider{pd}})}
+	m := s.members()[0]
+	before := s.relayPaths(s.members())
+	m.name = "old name"
+	dial := s.dialer(m)
+	pd.version++
+	if _, err := dial(context.Background(), "127.0.0.1:443"); err == nil || err.Error() != a.addr {
+		t.Fatalf("renamed member: %v", err)
+	}
+	renamed := s.members()
+	renamed[0].name = "new name"
+	if after := s.relayPaths(renamed); after[0].Key != before[0].Key {
+		t.Fatalf("key changed from %q to %q with the name", before[0].Key, after[0].Key)
+	}
+	pd.proxies = []C.Proxy{testRelay{provider: "b", addr: "127.0.0.1:102"}}
+	pd.version++
+	if _, err := dial(context.Background(), "127.0.0.1:443"); err == nil || err.Error() == "127.0.0.1:102" {
+		t.Fatalf("dialed another endpoint: %v", err)
+	}
+}
+
+// lockedSubscription can be updated while a tunnel runs.
+type lockedSubscription struct {
+	testSubscription
+	mu sync.Mutex
+}
+
+func (p *lockedSubscription) set(proxies []C.Proxy) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.proxies = proxies
+	p.version++
+}
+
+func (p *lockedSubscription) Version() uint32 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.testSubscription.Version()
+}
+
+func (p *lockedSubscription) Proxies() []C.Proxy {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.testSubscription.Proxies()
+}
+
+// A provider update reaches the running tunnel, and an empty one does not.
+func TestHedgeTunFollowsProvider(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := testRelay{provider: "a", addr: "127.0.0.1:101"}
+		b := testRelay{provider: "a", addr: "127.0.0.1:102"}
+		pd := &lockedSubscription{}
+		pd.set([]C.Proxy{a})
+		h, err := NewHedgeTun(GroupCommonOption{Name: "test"}, map[string]any{"server": "127.0.0.1:443", "psk": strings.Repeat("ab", 16)}, nil, []P.ProxyProvider{pd})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h.Close()
+		if _, err := h.state.start(); err != nil {
+			t.Fatal(err)
+		}
+		for _, step := range []struct {
+			proxies []C.Proxy
+			want    int
+		}{{[]C.Proxy{a, b}, 2}, {nil, 2}, {[]C.Proxy{b}, 1}} {
+			time.Sleep(hedgeTunFollow / 2)
+			pd.set(step.proxies)
+			time.Sleep(hedgeTunFollow)
+			synctest.Wait()
+			if got := h.state.dialed(); len(got) != step.want {
+				t.Fatalf("after an update to %d members: %v", len(step.proxies), got)
+			}
+		}
+	})
+}

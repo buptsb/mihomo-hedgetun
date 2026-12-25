@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -59,7 +60,7 @@ type hedgeTunState struct {
 	mu        sync.Mutex
 	starting  *hedgeTunStart
 	client    *hedgeconn.Client
-	paths     []string              // the members the tunnel dials, fixed when it starts
+	paths     []string              // the members the tunnel dials
 	endpoints map[string]relayOwner // live or dialing, including forks
 }
 
@@ -182,6 +183,52 @@ func (s *hedgeTunState) runStart(attempt *hedgeTunStart) {
 	attempt.client, attempt.err = cl, err
 	s.starting = nil
 	close(attempt.done)
+	if cl != nil && s.ctx.Err() == nil {
+		go s.follow(cl)
+	}
+}
+
+// hedgeTunFollow is how often a running tunnel looks for changed members.
+const hedgeTunFollow = 10 * time.Second
+
+// follow keeps the running tunnel's relays in step with the group's members
+// as its providers update. An empty list is more likely a broken
+// subscription than a wish, so it changes nothing.
+func (s *hedgeTunState) follow(cl *hedgeconn.Client) {
+	_, last := s.gb.proxySnapshot(false)
+	// The first round also covers an update since the tunnel's own snapshot.
+	pending := true
+	t := time.NewTicker(hedgeTunFollow)
+	defer t.Stop()
+	for {
+		select {
+		case <-t.C:
+		case <-s.ctx.Done():
+			return
+		}
+		_, generation := s.gb.proxySnapshot(false)
+		if generation == 0 || generation == last && !pending {
+			continue
+		}
+		paths := s.relayPaths(s.members())
+		if len(paths) == 0 {
+			continue
+		}
+		added, removed, err := cl.SetPaths(s.ctx, paths)
+		if s.ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			log.Warnln("[%s] updating members: %v", s.name, err)
+		}
+		last, pending = generation, false
+		s.mu.Lock()
+		s.paths = cl.Paths()
+		s.mu.Unlock()
+		if len(added)+len(removed) > 0 {
+			log.Infoln("[%s] members changed: added %v, removed %v", s.name, added, removed)
+		}
+	}
 }
 
 // open runs without the state lock. Only one attempt can reach it at a time.
@@ -202,6 +249,40 @@ func (s *hedgeTunState) open() (*hedgeconn.Client, error) {
 	if !ready {
 		log.Warnln("[%s] starting without every provider loaded", s.name)
 	}
+	paths := s.relayPaths(members)
+	s.cfg.OnStatus(s.logStatus)
+	cl, err := hedgeconn.Start(s.ctx, s.cfg, paths)
+	if err != nil {
+		return nil, err
+	}
+	names := cl.Paths()
+	log.Infoln("[%s] hedgetun to %s over %d members: %v", s.name, s.cfg.Server(), len(names), names)
+	aliases := cl.Aliases()
+	if omitted := len(paths) - len(aliases) - len(names); omitted > 0 {
+		log.Warnln("[%s] omitted %d endpoints beyond the tunnel path limit", s.name, omitted)
+	}
+	for _, a := range aliases {
+		log.Infoln("[%s] %s is another name for %s — not dialed", s.name, a.Name, a.Same)
+	}
+	return cl, nil
+}
+
+// logStatus reports the tunnel's state changes. Without it a wrong key or a
+// dead server only shows as connections that hang.
+func (s *hedgeTunState) logStatus(st hedgeconn.Status) {
+	switch {
+	case !st.Up:
+		log.Warnln("[%s] tunnel is down, none of %d relays connected: %s", s.name, st.Total, st.Reason)
+	case st.Reason != "":
+		log.Infoln("[%s] tunnel is up over %d of %d relays; most common failure: %s", s.name, st.Connected, st.Total, st.Reason)
+	default:
+		log.Infoln("[%s] tunnel is up over %d of %d relays", s.name, st.Connected, st.Total)
+	}
+}
+
+// relayPaths describes the members to hedgeconn. A path is identified by
+// its endpoint, so renaming a node does not interrupt it.
+func (s *hedgeTunState) relayPaths(members []member) []hedgeconn.Path {
 	counts := make(map[string]int)
 	for _, m := range members {
 		counts[m.name]++
@@ -217,22 +298,13 @@ func (s *hedgeTunState) open() (*hedgeconn.Client, error) {
 			ordinals[m.proxyKey]++
 			label += " #" + strconv.Itoa(ordinals[m.proxyKey])
 		}
-		paths[i] = hedgeconn.Path{Name: label, Addr: m.addr, Dial: s.dialer(m)}
+		key := relayEndpoint(m.addr)
+		if m.addr == "" {
+			key = m.provider + "\x00" + m.name
+		}
+		paths[i] = hedgeconn.Path{Name: label, Key: key, Addr: m.addr, Dial: s.dialer(m)}
 	}
-	cl, err := hedgeconn.Start(s.ctx, s.cfg, paths)
-	if err != nil {
-		return nil, err
-	}
-	names := cl.Paths()
-	log.Infoln("[%s] hedgetun to %s over %d members: %v", s.name, s.cfg.Server(), len(names), names)
-	aliases := cl.Aliases()
-	if omitted := len(paths) - len(aliases) - len(names); omitted > 0 {
-		log.Warnln("[%s] omitted %d endpoints beyond the tunnel path limit", s.name, omitted)
-	}
-	for _, a := range aliases {
-		log.Infoln("[%s] %s is another name for %s — not dialed", s.name, a.Name, a.Same)
-	}
-	return cl, nil
+	return paths
 }
 
 // WarmUp is called by the executor once DNS and the inner dialer are ready.
@@ -365,6 +437,7 @@ func toIPs(addrs []netip.Addr) []net.IP {
 // A unique name follows replacements in its original provider. If that
 // provider has several endpoints with the name, redial the original one.
 // Another endpoint may already have its own path through this tunnel.
+// If the name is gone, the node may have been renamed: use its endpoint.
 func (m member) lookup(proxies []C.Proxy) int {
 	replacement := -1
 	ambiguous := false
@@ -379,6 +452,11 @@ func (m member) lookup(proxies []C.Proxy) int {
 			ambiguous = true
 		}
 		replacement = i
+	}
+	if replacement < 0 && m.addr != "" {
+		return slices.IndexFunc(proxies, func(p C.Proxy) bool {
+			return p != nil && p.Type() != C.Compatible && p.Addr() == m.addr
+		})
 	}
 	if m.exact || ambiguous {
 		return -1

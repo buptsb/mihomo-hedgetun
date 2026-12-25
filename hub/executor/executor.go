@@ -536,6 +536,15 @@ func updateIPTables(cfg *config.Config) {
 
 func Shutdown() {
 	listener.Cleanup()
+	// Let hedgetun servers release our sessions now, not after a timeout.
+	var wg sync.WaitGroup
+	for _, p := range tunnel.Proxies() {
+		if group, ok := p.Adapter().(*outboundgroup.HedgeTun); ok {
+			wg.Add(1)
+			go func() { defer wg.Done(); _ = group.Close() }()
+		}
+	}
+	wg.Wait()
 	tproxy.CleanupTProxyIPTables()
 	resolver.StoreFakePoolState()
 
