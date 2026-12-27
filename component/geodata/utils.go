@@ -197,6 +197,13 @@ func ClearGeoSiteCache() {
 	loadGeoSiteMatcherSF.Reset()
 }
 
+// ClearGeoSiteLists drops the parsed domain lists and keeps the matchers
+// built from them. The lists are several times larger and nothing reads them
+// after the rules are built; a reload that needs one parses it again.
+func ClearGeoSiteLists() {
+	loadGeoSiteMatcherListSF.Reset()
+}
+
 func ClearGeoIPCache() {
 	loadGeoIPMatcherSF.Reset()
 }

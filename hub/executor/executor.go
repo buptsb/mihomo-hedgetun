@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"os"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"sync"
 	"time"
@@ -120,7 +121,8 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	loadProvider(cfg.Providers)
 	updateProfile(cfg)
 	loadProvider(cfg.RuleProviders)
-	runtime.GC()
+	geodata.ClearGeoSiteLists()
+	debug.FreeOSMemory() // startup's garbage would otherwise stay resident
 	tunnel.OnRunning()
 	updateUpdater(cfg)
 
